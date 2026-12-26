@@ -1,6 +1,6 @@
 # Video Translator — 多模态视频直接翻译 Skill
 
-[![Version](https://img.shields.io/badge/version-v2026.12.1-blue.svg)](https://github.com/luluyayawawa123/video-translator/releases)
+[![Version](https://img.shields.io/badge/version-v2026.12.2-blue.svg)](https://github.com/luluyayawawa123/video-translator/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.10%2B%20(Stdlib%20Only)-yellow.svg)](https://www.python.org/)
 
@@ -30,7 +30,7 @@
 | :--- | :--- | :--- |
 | **预处理目标帧率** | CFR 取 `min(source_fps, 24)`；VFR 按真实 PTS 与有效峰值帧率取 `min(peak_fps, 24)` 重采样（低帧率绝不补帧） | 固定轻量压制：`min(source_fps, 2)`（最高 `2 FPS`） |
 | **动态 GOP 与 B 帧** | `gop = round(target_fps × 2)`（约 2 秒一个关键帧），强制 `-bf 0` | `-g 4`（约 2 秒一个关键帧），强制 `-bf 0` |
-| **分辨率与编码链** | 短边 `> 720p` 缩至 720p（`≤ 720p` 保持原分辨率）；优先 `hevc_nvenc` → `h264_nvenc` → CPU `libx264` | 同左 |
+| **分辨率与编码链** | 短边 `> 720p` 缩至 720p（`≤ 720p` 保持原分辨率）；`hevc_nvenc (p7/cq28)` → `h264_nvenc (p7/cq27)` → `libx264 (fast/crf24)` | 同左分辨率；`hevc_nvenc (p5/cq26)` → `h264_nvenc (p5/cq23)` → `libx264 (fast/crf23)` |
 | **模型首轮通看** | 使用原生 `VideoOptions` 按 **`1 FPS` + 音画同读** 通看每段切片 | 按 `1 FPS` 音画同读 |
 | **局部精细回看** | 遇动作示范、花字闪现、画面指代或口型/术语歧义时，仅对数秒精准区间按需提至 **`2–24 FPS`** 与更高分辨率 | 最高仅支持回看到 **`2 FPS`** |
 | **适用场景** | **绝大多数视频**（运动教程、数码开箱、操作演示、快剪 Vlog、访谈等） | 纯口播、静态 PPT/播客画面，或希望极限压缩代理视频体积时 |
@@ -55,7 +55,7 @@
 
 ### 方式一：下载 Release 安装包（推荐）
 
-1. 前往 [Releases 页面](https://github.com/luluyayawawa123/video-translator/releases) 下载最新安装包 `video-translator-v2026.12.1.zip`。
+1. 前往 [Releases 页面](https://github.com/luluyayawawa123/video-translator/releases) 下载最新安装包 `video-translator-v2026.12.2.zip`。
 2. 将压缩包直接解压到你的 Agent 全局 Skills 目录（以 Antigravity 为例）：
    - **Windows**：`%USERPROFILE%\.gemini\config\skills\`
    - **macOS / Linux**：`~/.gemini/config/skills/`

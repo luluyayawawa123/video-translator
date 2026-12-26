@@ -2,8 +2,8 @@
 name: video-translator
 description: 多模态视频直接翻译为 SRT 字幕工具。输入对象是视频文件（而非已有 SRT 字幕），由当前多模态大模型直接观看画面并收听原声完成原语转录、全片双零原语纠错（含用户交互勾选）、AI 推荐并询问翻译风格、全局翻译质检与分语种交付（英文交付双语 SRT，日/韩等其他语交付单语中文 SRT）；可选开启多说话人模式，额外交付适配 srt2audio-minimax-multi 配音工具的带 [SPEAKER_XX] 标签单语中文 SRT。当用户说「视频翻译」「翻译视频」「翻译这个视频」「把视频翻译成字幕」「给视频做字幕」，或输入极简指令「<无后缀视频名> 视频翻译」（如「别只练马拉松，这会让你停滞不前 视频翻译」，可附加「多说话人模式」）时必须触发本 skill。若输入对象是已有 SRT 文件请使用 subtitle-translator；若需硬编码烧录字幕请使用 subtitle-burner。
 metadata:
-  version: 2026.12.1
-  updated-at: '2026-12-24'
+  version: 2026.12.2
+  updated-at: '2026-12-25'
 ---
 
 # 多模态视频翻译 (Video Translator)
@@ -114,7 +114,9 @@ $vtSkill = "$HOME\.gemini\config\skills\video-translator"
   - **动态 GOP 与关 B 帧**：`gop_size = max(1, round(target_fps * 2))`（目标最大关键帧间隔约 2 秒：如 `2 FPS → -g 4`、`10 FPS → -g 20`、`15 FPS → -g 30`、`24 FPS → -g 48`）；继续强制 `-bf 0` 关闭 B 帧，并由脚本用 `ffprobe` 实测校验实际关键帧分布；
   - **有理数全局相位并行压制**：使用 Python `Fraction` 精准处理 `24000/1001`、`30000/1001`、`60000/1001`、`24/1`、`30/1`、`60/1` 等有理数帧率；按全局输出帧编号划分并行边界（段长尽量对齐 `gop_size` 整数倍），每段通过 `-ss <keyframe> -copyts` + 全局 `fps` 网格 + `trim=start_pts=<start_frame>` + `setpts=PTS-STARTPTS` + `-r <num>/<den>` + `-video_track_timescale` 压制，确保与单进程连续压制逐帧对齐、零采样相位漂移、零接缝误差；
   - **分辨率**：短边 `> 720p`（含 1080p / 2K / 4K，兼顾横竖屏不拉伸）缩至 **720p**；短边 `≤ 720p` 保持原分辨率不放大；
-  - **编码器回退链**：优先 CUDA `hevc_nvenc -preset p5 -rc vbr -cq 26 -b:v 0` → 不可用或失败时回退 `h264_nvenc -preset p5 -rc vbr -cq 23 -b:v 0` → 继续不可用时回退 CPU `libx264 -preset fast -crf 23`；NVENC 并发冲突自动串行退避重试（最多 3 次）；
+  - **编码器回退链（按采样模式分档，NVENC 并发冲突自动串行退避重试最多 3 次）**：
+    - `dynamic` 动态模式（默认）：优先 CUDA `hevc_nvenc -preset p7 -rc vbr -cq 28 -b:v 0` → 不可用或失败时回退 `h264_nvenc -preset p7 -rc vbr -cq 27 -b:v 0` → 继续不可用时回退 CPU `libx264 -preset fast -crf 24`；
+    - `static` 静态模式（2 FPS，保持不变）：优先 CUDA `hevc_nvenc -preset p5 -rc vbr -cq 26 -b:v 0` → 回退 `h264_nvenc -preset p5 -rc vbr -cq 23 -b:v 0` → 回退 CPU `libx264 -preset fast -crf 23`；
   - **音频整轨挂回与起点保护**：不分段，从原视频整轨挂回；兼容 MP4（`aac`/`mp3`/`ac3`/`eac3`/`alac`）优先 `-c:a copy`，其余或封装失败时兜底整轨 `aac 96k`，保留 `+faststart` 与原始音视频相对起点偏移；
   - **强化时间轴硬校验**：校验音频时长差 `≤ 0.1s`、视频时长差 `≤ 1/actual_fps + 0.1s`、首帧视频 PTS、首个有效音频时间戳、音视频相对起点、全局 PTS 单调连续性、并行接缝误差、输出总帧数与累积漂移；任一硬指标失败即拒绝继续；
   - **探针保护**：`--make-fps-probe` 探针始终基于**原始源视频**生成，绝不受代理压制帧率干扰。

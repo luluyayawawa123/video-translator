@@ -108,20 +108,39 @@ class TestVideoPreprocessing(unittest.TestCase):
             self.assertEqual(plan["gop_size"], want_gop, msg=f"gop case={src_rat},{mode},{exp_fps}")
 
     def test_02_encoders_hevc_h264_libx264_and_gop_effective(self):
-        """实际验证当前设备可用编码路径：hevc_nvenc(p5/cq26)、h264_nvenc(p5/cq23)、libx264(fast/crf23)及实际 GOP 生效与原文件保护。"""
+        """实际验证双模式编码参数分档（dynamic: p7/cq28, p7/cq27, fast/crf24；static: p5/cq26, p5/cq23, fast/crf23）及实际 GOP 生效。"""
+        # dynamic 动态模式新参数
         self.assertEqual(
-            pvs.build_encoder_flags("hevc_nvenc", 48),
-            ["-c:v", "hevc_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", "26", "-b:v", "0", "-bf", "0", "-g", "48", "-tag:v", "hvc1"],
+            pvs.build_encoder_flags("hevc_nvenc", 48, sampling_mode="dynamic"),
+            ["-c:v", "hevc_nvenc", "-preset", "p7", "-rc", "vbr", "-cq", "28", "-b:v", "0", "-bf", "0", "-g", "48", "-tag:v", "hvc1"],
         )
         self.assertEqual(
-            pvs.build_encoder_flags("h264_nvenc", 48),
-            ["-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", "23", "-b:v", "0", "-bf", "0", "-g", "48"],
+            pvs.build_encoder_flags("h264_nvenc", 48, sampling_mode="dynamic"),
+            ["-c:v", "h264_nvenc", "-preset", "p7", "-rc", "vbr", "-cq", "27", "-b:v", "0", "-bf", "0", "-g", "48"],
         )
         self.assertEqual(
-            pvs.build_encoder_flags("libx264", 48),
-            ["-c:v", "libx264", "-preset", "fast", "-crf", "23", "-bf", "0", "-g", "48"],
+            pvs.build_encoder_flags("libx264", 48, sampling_mode="dynamic"),
+            ["-c:v", "libx264", "-preset", "fast", "-crf", "24", "-bf", "0", "-g", "48"],
         )
-        expected_quality = {
+        # static 静态模式保持原参数不变
+        self.assertEqual(
+            pvs.build_encoder_flags("hevc_nvenc", 4, sampling_mode="static"),
+            ["-c:v", "hevc_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", "26", "-b:v", "0", "-bf", "0", "-g", "4", "-tag:v", "hvc1"],
+        )
+        self.assertEqual(
+            pvs.build_encoder_flags("h264_nvenc", 4, sampling_mode="static"),
+            ["-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", "23", "-b:v", "0", "-bf", "0", "-g", "4"],
+        )
+        self.assertEqual(
+            pvs.build_encoder_flags("libx264", 4, sampling_mode="static"),
+            ["-c:v", "libx264", "-preset", "fast", "-crf", "23", "-bf", "0", "-g", "4"],
+        )
+        expected_dynamic_quality = {
+            "hevc_nvenc": "cq 28 (preset p7)",
+            "h264_nvenc": "cq 27 (preset p7)",
+            "libx264": "crf 24 (preset fast)",
+        }
+        expected_static_quality = {
             "hevc_nvenc": "cq 26 (preset p5)",
             "h264_nvenc": "cq 23 (preset p5)",
             "libx264": "crf 23 (preset fast)",
@@ -136,7 +155,7 @@ class TestVideoPreprocessing(unittest.TestCase):
             mf = self._run_cli(str(src), "--sampling-mode", "dynamic", "--encoder", enc, "--encode-workers", "2")
             prep = mf["preprocess"]
             self.assertEqual(prep["actual_encoder"], enc)
-            self.assertEqual(prep["quality"], expected_quality[enc])
+            self.assertEqual(prep["quality"], expected_dynamic_quality[enc])
             self.assertEqual(prep["sampling_mode"], "dynamic")
             self.assertEqual(prep["target_fps_rational"], "24/1")
             self.assertEqual(prep["actual_output_fps"], 24.0)
@@ -153,6 +172,12 @@ class TestVideoPreprocessing(unittest.TestCase):
                 "preprocessing_elapsed_seconds", "actual_encoder", "parallel_worker_count",
             ):
                 self.assertIn(req_key, mf["stats"], msg=f"missing stats key: {req_key}")
+
+            # 同步验证 static 模式保持旧参数
+            mf_s = self._run_cli(str(src), "--sampling-mode", "static", "--encoder", enc, "--encode-workers", "1")
+            self.assertEqual(mf_s["preprocess"]["quality"], expected_static_quality[enc])
+            self.assertEqual(mf_s["preprocess"]["gop_size"], 4)
+            self.assertTrue(mf_s["preprocess"]["timeline_check"]["passed"])
 
         # 确认原始源视频字节级零改动
         self.assertEqual(_sha256(src), orig_hash)

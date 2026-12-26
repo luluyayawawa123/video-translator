@@ -16,8 +16,9 @@ prepare_video_segments.py - video-translator 视频定位、双模式并行预�
      使用 -ss <keyframe> -copyts + 全局 fps 网格 + trim=start_pts=<start_frame> + setpts=PTS-STARTPTS +
      -r <num>/<den> + -video_track_timescale，使每段与单进程连续压制逐帧对齐、零接缝漂移；
    - 分辨率：短边 > 720p 缩至 720p（兼顾横竖屏不拉伸），<= 720p 保持原分辨率不放大；
-   - 编码器：优先 CUDA hevc_nvenc (p5/vbr/cq26) -> 回退 h264_nvenc (p5/vbr/cq23) -> 回退 CPU libx264 (fast/crf23)，
-     NVENC 并发冲突自动串行退避重试；
+   - 编码器（按采样模式分档，回退链均保持 hevc_nvenc -> h264_nvenc -> libx264，NVENC 并发冲突自动串行退避重试）：
+     - dynamic（默认）：hevc_nvenc (p7/vbr/cq28) -> h264_nvenc (p7/vbr/cq27) -> libx264 (fast/crf24)
+     - static（2 FPS）：hevc_nvenc (p5/vbr/cq26) -> h264_nvenc (p5/vbr/cq23) -> libx264 (fast/crf23)
    - 音频：不分段，从原视频整轨挂回（aac/mp3/ac3/eac3/alac 优先 -c:a copy，其余或封装失败兜底 aac 96k），
      保留原始音视频相对起点偏移，+faststart；
    - 增强时间轴硬校验：校验音视频时长、首帧视频 PTS、首个有效音频时间戳、音画相对起点、全局 PTS 连续性、
@@ -634,26 +635,51 @@ def _get_available_encoders() -> set[str]:
     return avail
 
 
-def build_encoder_flags(enc_name: str, gop_size: int) -> list[str]:
+ENCODER_PROFILES: dict[str, dict[str, dict[str, str]]] = {
+    "dynamic": {
+        "hevc_nvenc": {"preset": "p7", "qflag": "-cq", "qval": "28"},
+        "h264_nvenc": {"preset": "p7", "qflag": "-cq", "qval": "27"},
+        "libx264": {"preset": "fast", "qflag": "-crf", "qval": "24"},
+    },
+    "static": {
+        "hevc_nvenc": {"preset": "p5", "qflag": "-cq", "qval": "26"},
+        "h264_nvenc": {"preset": "p5", "qflag": "-cq", "qval": "23"},
+        "libx264": {"preset": "fast", "qflag": "-crf", "qval": "23"},
+    },
+}
+
+
+def _resolve_encoder_profile(enc_name: str, sampling_mode: str = "dynamic") -> dict[str, str]:
+    mode_key = "static" if sampling_mode == "static" else "dynamic"
+    profile_map = ENCODER_PROFILES[mode_key]
+    if enc_name not in profile_map:
+        raise ValueError(f"不支持的编码器: {enc_name}")
+    return profile_map[enc_name]
+
+
+def build_encoder_flags(enc_name: str, gop_size: int, sampling_mode: str = "dynamic") -> list[str]:
     gop = str(max(1, int(gop_size)))
+    prof = _resolve_encoder_profile(enc_name, sampling_mode)
     if enc_name == "hevc_nvenc":
-        return ["-c:v", "hevc_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", "26", "-b:v", "0", "-bf", "0", "-g", gop, "-tag:v", "hvc1"]
+        return ["-c:v", "hevc_nvenc", "-preset", prof["preset"], "-rc", "vbr", "-cq", prof["qval"], "-b:v", "0", "-bf", "0", "-g", gop, "-tag:v", "hvc1"]
     if enc_name == "h264_nvenc":
-        return ["-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", "23", "-b:v", "0", "-bf", "0", "-g", gop]
+        return ["-c:v", "h264_nvenc", "-preset", prof["preset"], "-rc", "vbr", "-cq", prof["qval"], "-b:v", "0", "-bf", "0", "-g", gop]
     if enc_name == "libx264":
-        return ["-c:v", "libx264", "-preset", "fast", "-crf", "23", "-bf", "0", "-g", gop]
+        return ["-c:v", "libx264", "-preset", prof["preset"], "-crf", prof["qval"], "-bf", "0", "-g", gop]
     raise ValueError(f"不支持的编码器: {enc_name}")
 
 
-def describe_encoder_quality(enc_name: str) -> str:
-    if enc_name == "hevc_nvenc":
-        return "cq 26 (preset p5)"
-    if enc_name == "h264_nvenc":
-        return "cq 23 (preset p5)"
-    return "crf 23 (preset fast)"
+def describe_encoder_quality(enc_name: str, sampling_mode: str = "dynamic") -> str:
+    prof = _resolve_encoder_profile(enc_name, sampling_mode)
+    label = "cq" if prof["qflag"] == "-cq" else "crf"
+    return f"{label} {prof['qval']} (preset {prof['preset']})"
 
 
-def detect_encoder_candidates(target_fps: Fraction, forced_encoder: str = "auto") -> list[tuple[str, list[str]]]:
+def detect_encoder_candidates(
+    target_fps: Fraction,
+    forced_encoder: str = "auto",
+    sampling_mode: str = "dynamic",
+) -> list[tuple[str, list[str]]]:
     """
     返回按优先级排列的编码器候选链：
     - auto: hevc_nvenc -> h264_nvenc -> libx264
@@ -665,20 +691,23 @@ def detect_encoder_candidates(target_fps: Fraction, forced_encoder: str = "auto"
     if forced_encoder and forced_encoder != "auto":
         if forced_encoder not in avail:
             raise RuntimeError(f"请求的编码器 {forced_encoder} 在当前 FFmpeg 中不可用（可用: {sorted(avail)}）")
-        return [(forced_encoder, build_encoder_flags(forced_encoder, gop_size))]
+        return [(forced_encoder, build_encoder_flags(forced_encoder, gop_size, sampling_mode=sampling_mode))]
 
     chain: list[tuple[str, list[str]]] = []
     for name in ("hevc_nvenc", "h264_nvenc", "libx264"):
         if name in avail:
-            chain.append((name, build_encoder_flags(name, gop_size)))
+            chain.append((name, build_encoder_flags(name, gop_size, sampling_mode=sampling_mode)))
     if not chain:
-        chain.append(("libx264", build_encoder_flags("libx264", gop_size)))
+        chain.append(("libx264", build_encoder_flags("libx264", gop_size, sampling_mode=sampling_mode)))
     return chain
 
 
-def detect_preferred_encoder(target_fps: float | Fraction = 24) -> tuple[str, list[str]]:
+def detect_preferred_encoder(
+    target_fps: float | Fraction = 24,
+    sampling_mode: str = "dynamic",
+) -> tuple[str, list[str]]:
     tf = parse_fps_fraction(target_fps) or DYNAMIC_MAX_FPS
-    return detect_encoder_candidates(tf, forced_encoder="auto")[0]
+    return detect_encoder_candidates(tf, forced_encoder="auto", sampling_mode=sampling_mode)[0]
 
 
 def _build_scale_filter(width: int, height: int) -> tuple[str | None, str]:
@@ -1166,7 +1195,9 @@ def parallel_transcode_full_video(
             return False, seg_files, failed[0].get("error", "unknown encode error"), retry_count
         return True, seg_files, "", retry_count
 
-    enc_candidates = detect_encoder_candidates(target_fps, forced_encoder=forced_encoder)
+    enc_candidates = detect_encoder_candidates(
+        target_fps, forced_encoder=forced_encoder, sampling_mode=fps_plan["sampling_mode"]
+    )
     enc_name = enc_candidates[0][0]
     used_fallback_cpu = False
     fallback_history: list[dict] = []
@@ -1268,7 +1299,7 @@ def parallel_transcode_full_video(
         "target_resolution": res_label,
         "actual_encoder": enc_name,
         "encoder": enc_name,
-        "quality": describe_encoder_quality(enc_name),
+        "quality": describe_encoder_quality(enc_name, fps_plan["sampling_mode"]),
         "audio_mode": audio_mode,
         "audio_copy_used": audio_copy_used,
         "v_start_delay_preserved_sec": round(v_delay_applied, 6),
@@ -1357,6 +1388,7 @@ def cut_segment_lossless(
     info: dict,
     is_first_segment: bool = False,
     target_fps: Fraction | None = None,
+    sampling_mode: str = "dynamic",
 ) -> dict:
     """
     从精确关键帧 t_key 无损切到 clip_end。
@@ -1374,7 +1406,7 @@ def cut_segment_lossless(
 
     def run_compat_encode() -> str:
         tf = target_fps or parse_fps_fraction(info.get("native_fps_rational") or info.get("native_fps")) or DYNAMIC_MAX_FPS
-        enc_name, enc_flags = detect_preferred_encoder(tf)
+        enc_name, enc_flags = detect_preferred_encoder(tf, sampling_mode=sampling_mode)
         audio_args = ["-c:a", "copy"] if a_ok else ["-c:a", "aac", "-b:a", "128k"]
         cmd = [
             "ffmpeg", "-y",
@@ -1391,7 +1423,7 @@ def cut_segment_lossless(
         ]
         res = run_cmd(cmd, timeout=1800)
         if res.returncode != 0 and enc_name != "libx264":
-            gop = str(compute_gop_size(tf))
+            cpu_flags = build_encoder_flags("libx264", compute_gop_size(tf), sampling_mode=sampling_mode)
             cmd_cpu = [
                 "ffmpeg", "-y",
                 "-ss", f"{rel_key:.6f}",
@@ -1399,7 +1431,7 @@ def cut_segment_lossless(
                 "-t", f"{clip_dur:.6f}",
                 "-map", "0:v:0",
                 "-map", "0:a:0",
-                "-c:v", "libx264", "-preset", "fast", "-crf", "23", "-bf", "0", "-g", gop,
+                *cpu_flags,
                 *audio_args,
                 "-avoid_negative_ts", "make_zero",
                 "-movflags", "+faststart",
@@ -1718,6 +1750,7 @@ def _run_pipeline(
                     info=work_info,
                     is_first_segment=(idx == 0),
                     target_fps=effective_tf,
+                    sampling_mode=args.sampling_mode,
                 )
                 segments.append({
                     "seg_index": idx,
