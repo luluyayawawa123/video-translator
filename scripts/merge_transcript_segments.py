@@ -6,15 +6,16 @@ merge_transcript_segments.py - 将多模态分段转录 JSON 合并为全局绝�
 1. 读取 prepare_video_segments.py 生成的 manifest.json。
 2. 读取每段对应的局部转录 JSON（seg_000.json, seg_001.json...），按每段精确的 clip_offset_sec
    换算为原视频全局绝对时间轴。
-3. 依据各段核心归属区间 [own_start_sec, own_end_sec) 及文本相似度去重规则，无缝拼接跨界句子，
-   杜绝重叠区重复转录或句中截断。
-4. 严格校验时间轴单调递增、零空白文本、连续编号，安全落盘到源视频同目录（不覆盖已有文件）。
-5. 输出每个分段边界前后各 2 条字幕的衔接核查报告，供 AI 强制肉眼复核。
+3. 只在相邻文件的共同时间内匹配词序、说话人和时间均一致的发声，逐项记录去重依据。
+4. 冲突先回听，未解决前不写文件。保留只出现一次的语句与真实重复。
+5. 输出交界前后各 2 条及去重明细，安全落盘到源视频同目录。
 
 仅依赖 Python 标准库。
 """
 
 import argparse
+from bisect import bisect_left
+from collections import Counter
 import json
 import re
 import sys
@@ -57,27 +58,6 @@ def sec_to_srt_time(sec: float) -> str:
     s = (ms_total % 60000) // 1000
     ms = ms_total % 1000
     return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
-
-
-def normalize_for_dedup(text: str) -> str:
-    # 去除标点空白后小写化，兼顾英文单词与中日韩字符
-    return re.sub(r"[\s\W_]+", "", text.lower(), flags=re.UNICODE)
-
-
-def text_similarity(a: str, b: str) -> float:
-    na, nb = normalize_for_dedup(a), normalize_for_dedup(b)
-    if not na or not nb:
-        return 0.0
-    if na == nb or na in nb or nb in na:
-        shorter, longer = (na, nb) if len(na) <= len(nb) else (nb, na)
-        if len(shorter) >= 4 and len(shorter) / len(longer) >= 0.45:
-            return 1.0
-    # 字符 2-gram Jaccard（同时兼容中/日/韩与英文）
-    ga = {na[i:i + 2] for i in range(max(1, len(na) - 1))}
-    gb = {nb[i:i + 2] for i in range(max(1, len(nb) - 1))}
-    inter = len(ga & gb)
-    union = len(ga | gb)
-    return inter / union if union else 0.0
 
 
 SPEAKER_ID_RE = re.compile(r"^SPEAKER_(\d+)$", re.IGNORECASE)
@@ -155,110 +135,110 @@ def load_segment_items(json_path: Path, seg_meta: dict, multi_speaker: bool = Fa
     return items
 
 
+def speech_key(text: str) -> str:
+    # 只忽略大小写、空白差异和句末标点。保留数字、词界、正负号及单位。
+    return " ".join(text.casefold().split()).rstrip(".!?,。！？，…")
+
+
+def match_fraction(a: dict, b: dict, lo: float, hi: float) -> float:
+    """只匹配相邻文件共有时段里的同一次发声。用较长句作分母，避免吞掉扩展句。"""
+    common = min(a["end"], b["end"], hi) - max(a["start"], b["start"], lo)
+    duration = max(a["end"] - a["start"], b["end"] - b["start"])
+    if common <= 0 or common + 1e-9 < 0.70 * duration or a["speaker"] != b["speaker"]:
+        return 0.0
+    key = speech_key(a["text"])
+    return common / duration if key and key == speech_key(b["text"]) else 0.0
+
+
 def merge_all_segments(manifest: dict, seg_json_dir: Path, multi_speaker: bool = False) -> tuple[list[dict], list[dict]]:
     segments = manifest["segments"]
-    total_segs = len(segments)
     video_dur = float(manifest["video"]["duration_sec"])
+    groups = []
+    reports = []
+    for seg in segments:
+        path = seg_json_dir / f"seg_{seg['seg_index']:03d}.json"
+        if not path.is_file():
+            raise FileNotFoundError(f"缺少第 {seg['seg_index']} 段的转录文件: {path}")
+        groups.append(load_segment_items(path, seg, multi_speaker=multi_speaker))
 
-    merged: list[dict] = []
-    boundary_reports: list[dict] = []
-
-    for i, seg in enumerate(segments):
-        seg_file = seg_json_dir / f"seg_{seg['seg_index']:03d}.json"
-        if not seg_file.is_file():
-            raise FileNotFoundError(f"缺少第 {seg['seg_index']} 段的转录文件: {seg_file}")
-
-        items = load_segment_items(seg_file, seg, multi_speaker=multi_speaker)
-        own_start = float(seg["own_start_sec"])
-        own_end = float(seg["own_end_sec"])
-        is_last = (i == total_segs - 1)
-
-        prev_tail_snapshot = merged[-2:] if merged else []
-        prev_last_end = merged[-1]["end"] if merged else 0.0
-        kept_this_seg: list[dict] = []
-        skipped_overlap = 0
-
-        for item in items:
-            s, e, txt = item["start"], item["end"], item["text"]
-            # 非尾段：起句已进入下一段核心归属区，留给下一段处理
-            if not is_last and s >= own_end:
+    # 对照两份原始转录。只看两个文件实际共有的时间，不拿同一文件的句子互相去重。
+    for i in range(1, len(segments)):
+        prev, curr = segments[i - 1], segments[i]
+        left, right = groups[i - 1], groups[i]
+        cut = float(curr["own_start_sec"])
+        lo = max(0.0, prev["clip_offset_sec"], curr["clip_offset_sec"])
+        hi = min(video_dur, prev["clip_offset_sec"] + prev["clip_duration_sec"],
+                 curr["clip_offset_sec"] + curr["clip_duration_sec"])
+        before = [j for j, x in enumerate(left) if x["end"] > lo and x["start"] < hi]
+        after = [k for k, x in enumerate(right) if x["end"] > lo and x["start"] < hi]
+        pairs = {(j, k): score for j in before for k in after
+                 if (score := match_fraction(left[j], right[k], lo, hi))}
+        left_counts = Counter(j for j, _ in pairs)
+        right_counts = Counter(k for _, k in pairs)
+        drop_left, drop_right = set(), set()
+        decisions = []
+        for (j, k), score in pairs.items():
+            if left_counts[j] != 1 or right_counts[k] != 1:
                 continue
+            a, b = left[j], right[k]
+            if a["start"] < cut:
+                keep, drop = a, b
+                drop_right.add(k)
+            else:
+                keep, drop = b, a
+                drop_left.add(j)
+            decisions.append({"kept": keep, "removed": drop, "shared_fraction": round(score, 4),
+                              "reason": "same_words_speaker_and_time"})
 
-            # 非首段：处理前重叠区去重与衔接
-            if i > 0:
-                # 1) 完全落在前一段归属区内且早于前段最后结束时间
-                if s < own_start - 0.15 and e <= prev_last_end + 0.4:
-                    skipped_overlap += 1
+        # 互相矛盾的重叠转录留给模型回听，不靠裁短、顺延时间或文本相似度消解。
+        conflicts = []
+        for j in before:
+            for k in after:
+                a, b = left[j], right[k]
+                if j in drop_left or k in drop_right:
                     continue
-                # 2) 与前段末尾 3 条时间接近且文本高度相似 -> 判为跨界重复句
-                is_dup = False
-                for prev in merged[-3:]:
-                    if abs(s - prev["start"]) <= 6.0 or s < prev["end"] + 1.0:
-                        if text_similarity(txt, prev["text"]) >= 0.65:
-                            is_dup = True
-                            break
-                if is_dup:
-                    skipped_overlap += 1
-                    continue
-                # 3) 起句明显早于前段末句的结束（且非重复）-> 若几乎整句被前段覆盖则跳过
-                if s < prev_last_end - 0.5 and e <= prev_last_end + 0.2:
-                    skipped_overlap += 1
-                    continue
+                if max(lo, a["start"], b["start"]) < min(hi, a["end"], b["end"]):
+                    conflicts.append({"left": a, "right": b})
+        unpaired = ([left[j] for j in before if j not in left_counts and left[j]["start"] >= cut]
+                    + [right[k] for k in after if k not in right_counts and right[k]["start"] < cut])
+        groups[i - 1] = [x for j, x in enumerate(left) if j not in drop_left]
+        groups[i] = [x for k, x in enumerate(right) if k not in drop_right]
+        reports.append({
+            "boundary": f"seg_{prev['seg_index']:03d} -> seg_{curr['seg_index']:03d}",
+            "nominal_boundary_sec": cut,
+            "overlap_sec": [round(lo, 4), round(hi, 4)] if hi > lo else None,
+            "skipped_overlap_items": len(decisions),
+            "deduplicated": decisions,
+            "unpaired": unpaired,
+            "conflicts": conflicts,
+        })
 
-            # 夹紧总时长并避免与上一条微小重叠
-            e = min(e, video_dur)
-            if merged and s < merged[-1]["end"]:
-                overlap_amt = merged[-1]["end"] - s
-                if overlap_amt <= 0.6:
-                    s = merged[-1]["end"]
-                else:
-                    # 较大时间倒流：贴齐并记录告警
-                    s = merged[-1]["end"]
-            if e <= s + 0.08:
-                e = min(video_dur, s + 0.3)
-
-            entry = {
-                "seg_index": seg["seg_index"],
-                "start": round(s, 3),
-                "end": round(e, 3),
-                "text": txt,
-                "speaker": item.get("speaker"),
-            }
-            merged.append(entry)
-            kept_this_seg.append(entry)
-
-        if i > 0:
-            gap_sec = None
-            if prev_tail_snapshot and kept_this_seg:
-                gap_sec = round(kept_this_seg[0]["start"] - prev_tail_snapshot[-1]["end"], 3)
-            boundary_reports.append({
-                "boundary": f"seg_{i - 1:03d} -> seg_{i:03d}",
-                "nominal_boundary_sec": own_start,
-                "skipped_overlap_items": skipped_overlap,
-                "gap_sec": gap_sec,
-                "gap_warning": (gap_sec is not None and gap_sec > 4.0),
-                "prev_tail": [
-                    {
-                        "time": f"{sec_to_srt_time(x['start'])} --> {sec_to_srt_time(x['end'])}",
-                        **({"speaker": x["speaker"]} if x.get("speaker") else {}),
-                        "text": x["text"],
-                    }
-                    for x in prev_tail_snapshot
-                ],
-                "next_head": [
-                    {
-                        "time": f"{sec_to_srt_time(x['start'])} --> {sec_to_srt_time(x['end'])}",
-                        **({"speaker": x["speaker"]} if x.get("speaker") else {}),
-                        "text": x["text"],
-                    }
-                    for x in kept_this_seg[:2]
-                ],
-            })
-
+    merged = []
+    for item in sorted((x for group in groups for x in group), key=lambda x: (x["start"], x["end"])):
+        entry = {key: item[key] for key in ("seg_index", "start", "end", "text", "speaker")}
+        entry["end"] = min(entry["end"], video_dur)
+        if merged and entry["start"] < merged[-1]["end"]:
+            # 冲突时不写 SRT，保留报告内的原始时间便于回听。
+            if entry["seg_index"] == merged[-1]["seg_index"]:
+                entry["start"] = merged[-1]["end"]
+        if entry["end"] <= entry["start"]:
+            raise ValueError(f"请复核第 {entry['seg_index']} 段的重叠或越界时间: {item}")
+        merged.append(entry)
     if not merged:
         raise ValueError("合并结果为空：未解析到任何有效字幕条目")
 
-    return merged, boundary_reports
+    def preview(x):
+        return {"time": f"{sec_to_srt_time(x['start'])} --> {sec_to_srt_time(x['end'])}",
+                **({"speaker": x["speaker"]} if x["speaker"] else {}), "text": x["text"]}
+
+    starts = [x["start"] for x in merged]
+    for report in reports:
+        pos = bisect_left(starts, report["nominal_boundary_sec"])
+        gap = round(starts[pos] - merged[pos - 1]["end"], 3) if 0 < pos < len(merged) else None
+        report.update(gap_sec=gap, gap_warning=gap is not None and gap > 4.0,
+                      prev_tail=[preview(x) for x in merged[max(0, pos - 2):pos]],
+                      next_head=[preview(x) for x in merged[pos:pos + 2]])
+    return merged, reports
 
 
 def render_srt(entries: list[dict], with_speaker: bool = False) -> str:
@@ -307,6 +287,13 @@ def main() -> int:
         out_target = args.output.expanduser().resolve() if args.output else default_out
 
         merged, boundary_reports = merge_all_segments(manifest, args.transcripts_dir, multi_speaker=args.multi_speaker)
+        if any(b["conflicts"] for b in boundary_reports):
+            print(json.dumps({"status": "review_required", "boundaries": boundary_reports,
+                              "message": "请回听冲突区间，修正分段转录后重新合并。本次未写入字幕。"},
+                             ensure_ascii=False, indent=2))
+            return 2
+        if any(a["end"] > b["start"] for a, b in zip(merged, merged[1:])):
+            raise ValueError("存在超出相邻分段交界的时间冲突，请核对切片时间与字幕。")
         srt_text = render_srt(merged, with_speaker=False)
         written = write_srt_safe(out_target, srt_text, overwrite=args.overwrite)
 

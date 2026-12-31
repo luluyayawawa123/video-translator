@@ -1,18 +1,45 @@
-# Video Translator — 多模态视频直接翻译 Skill
+# Video Translator — 视频翻译skill，多模态直出字幕
 
-[![Version](https://img.shields.io/badge/version-v2026.12.2-blue.svg)](https://github.com/luluyayawawa123/video-translator/releases)
+[![Version](https://img.shields.io/badge/version-v2026.12.3-blue.svg)](https://github.com/luluyayawawa123/video-translator/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.10%2B%20(Stdlib%20Only)-yellow.svg)](https://www.python.org/)
 
-面向多模态 AI Agent（如 Antigravity）的**独立自包含视频翻译 Skill**。直接输入视频文件，100% 由多模态大模型通过原生视听能力完成口播转录与时间轴输出（无需本地 Whisper / ASR 小模型），内置从智能预处理分段、双零原语纠错、跨领域风格翻译、四步质检润色到分语种交付的完整工作流。
+面向多模态 AI Agent 的**独立自包含视频翻译 Skill**，默认适配 **Antigravity**。直接输入视频文件，口播转录与时间轴 100% 由大模型通过原生视听能力完成（无需本地 Whisper / ASR 小模型），再结合 Agent 联网搜索的资料进行**视频、音频、联网资料三路交叉印证，先高质量纠错，再翻译**。内置从智能预处理分段、原语纠错、跨领域风格翻译、四步质检润色到分语种 SRT 交付的完整工作流。
+
+---
+
+## 核心思路：三路交叉印证，先纠错再翻译
+
+传统只靠音频的字幕转录，遇到口音、含混发音、同音词或专业术语，容易出现错听、专名误识别，甚至产生原声中不存在的“幻听”内容。这些错误如果直接进入翻译环节，译文即使通顺，也可能已经偏离说话者的原意。
+
+本 Skill 的核心优势，是**利用大模型的原生多模态能力，直接看视频、听原声，再结合 Agent 自身的联网搜索能力，让三路信息交叉印证，实现高质量的字幕纠错**：
+
+| 路径 | 使用的能力 | 纠错作用 |
+| :--- | :--- | :--- |
+| **看视频** | 大模型直接查看视频画面，读取人物名牌、PPT、图表，并理解动作语境 | 辅助理解口播上下文，核对专有名词拼写和视觉指代 |
+| **听音频** | 大模型直接收听原声，对存疑词句靶向回听 | 核对实际发音、词句和断句，识别可能的错听与幻听 |
+| **联网查资料** | 调用 Agent 自身的联网搜索能力，查证官方资料 | 核对术语、人名、品牌和产品型号的正确拼写，建立专名白名单 |
+
+三路信息相互核对后，再结合存疑片段靶向复核、全片原语“双零”纠错和用户勾选确认，在翻译前纠正错听、拼写和专名错误，减少错误向译文传递。纠错始终以实际口播为准，画面内容与联网资料作为理解和查证依据。
+
+---
+
+## 作者实测体验与理论兼容性
+
+本 Skill 默认适配 **Antigravity**，作者已使用 **Neon** 模型实测。
+
+> 我的实测评价：成品字幕质量极高，超过绝大多数人类字幕制作工作者的翻译水平。
+
+目前**只在 Antigravity 中实测过，其他 Agent 尚未测试**。理论上，能直接看视频、听音频的多模态模型都可以尝试，也包括**在 Codex 中配合 GPT 6.3 Astra 使用**；具体以模型和宿主提供的视频画面、音轨读取及联网搜索能力为准。
 
 ---
 
 ## 核心功能
 
-- **纯多模态视听转录**：大模型直接观看画面并收听原声，只译口播不误译花字，同时利用画面名牌、PPT、图表与动作语境辅助理解专有名词与视觉指代。
-- **高精度预处理与无损分段**：基于有理数全局相位并行压制、动态 GOP、整轨音频无损挂回与时间轴硬校验，长视频按 3 分钟 + 前后 5 秒双向重叠关键帧无损切分，杜绝接缝错位与音画漂移。
-- **双零原语纠错 + 靶向复核**：自动建立专名白名单，连续两轮物理重读 0 新增错误方可过关；对存疑词句自动切出外扩 2 秒纯音频与 50ms 音量能量表复核，最终由用户交互勾选确认。
+- **原生多模态视听转录**：大模型直接观看画面并收听原声，只译口播不误译花字，同时利用画面名牌、PPT、图表与动作语境辅助理解专有名词与视觉指代。
+- **高精度预处理、无损分段与严格跨段去重**：基于有理数全局相位并行压制、动态 GOP、整轨音频无损挂回与时间轴硬校验，长视频按 3 分钟 + 前后 5 秒双向重叠关键帧无损切分；跨段合并仅在相邻文件共有时段内一对一去重，冲突即暂停写盘交由回听复核，杜绝误吞真实重复口播与接缝错位。
+- **三路交叉印证 + 双零原语纠错 + 靶向复核**：结合视频画面、音频原声与联网查证结果建立专名白名单，连续两轮物理重读 0 新增错误方可过关；对存疑词句自动切出外扩 2 秒纯音频与 50ms 音量能量表复核，最终由用户交互勾选确认。
+- **可选词级时间轴打磨（`--align`，默认关闭）**：默认直接沿用多模态原生时间轴；按片显式启用后，可借助可选本地 `faster-whisper-xxl` 仅校准已定稿字幕的起止时间（不改任何文字、序号与断句），内置防 BGM 干扰全量异常检测、两级缓存与主代理复听闭环。
 - **内置 12 套跨领域多文风预设**：覆盖科普、科技数码、商业财经、人文纪录片、生活 Vlog、冷面吐槽、学术课程、游戏影音及跑步运动等场景，AI 根据视频内容智能推荐并交由用户确认。
 - **全局视角翻译 + 四步质检**：全片通读锁定术语表后分批翻译，依次执行语义对齐抽查（防篡位）、防破词静态检查、逐批中文自然度精读（含零修正熔断机制）与标点规范化（直角引号 `「」`/`『』`）。
 - **分语种交付 & 多说话人配音模式**：
@@ -31,8 +58,7 @@
 | **预处理目标帧率** | CFR 取 `min(source_fps, 24)`；VFR 按真实 PTS 与有效峰值帧率取 `min(peak_fps, 24)` 重采样（低帧率绝不补帧） | 固定轻量压制：`min(source_fps, 2)`（最高 `2 FPS`） |
 | **动态 GOP 与 B 帧** | `gop = round(target_fps × 2)`（约 2 秒一个关键帧），强制 `-bf 0` | `-g 4`（约 2 秒一个关键帧），强制 `-bf 0` |
 | **分辨率与编码链** | 短边 `> 720p` 缩至 720p（`≤ 720p` 保持原分辨率）；`hevc_nvenc (p7/cq28)` → `h264_nvenc (p7/cq27)` → `libx264 (fast/crf24)` | 同左分辨率；`hevc_nvenc (p5/cq26)` → `h264_nvenc (p5/cq23)` → `libx264 (fast/crf23)` |
-| **模型首轮通看** | 使用原生 `VideoOptions` 按 **`1 FPS` + 音画同读** 通看每段切片 | 按 `1 FPS` 音画同读 |
-| **局部精细回看** | 遇动作示范、花字闪现、画面指代或口型/术语歧义时，仅对数秒精准区间按需提至 **`2–24 FPS`** 与更高分辨率 | 最高仅支持回看到 **`2 FPS`** |
+| **模型读取策略** | 预处理与模型读取相互独立：由当前模型自主决定采样帧率、分辨率与时间窗口，可按需对局部片段高频精细回看（显式传入 `StartTime`/`EndTime` 防默认窗口截断） | 同左由模型自主决定读取策略，但代理视频最高仅含 `2 FPS` 视觉帧 |
 | **适用场景** | **绝大多数视频**（运动教程、数码开箱、操作演示、快剪 Vlog、访谈等） | 纯口播、静态 PPT/播客画面，或希望极限压缩代理视频体积时 |
 | **触发方式** | 默认自动启用，无需额外指定 | 在指令中明确附加「使用静态抽帧模式」或「2 FPS 静态模式」 |
 
@@ -42,11 +68,12 @@
 
 ## 环境依赖
 
-- **多模态 AI Agent 宿主**：支持视频文件读取（含画面与音轨）的 Agent 环境，推荐 **Antigravity**（原生支持 `read_file` 的 `VideoOptions` 按需动态抽帧）。
+- **多模态 AI Agent 宿主**：支持视频文件读取（含画面与音轨）并提供联网搜索能力的 Agent 环境，默认适配 **Antigravity**（原生支持 `read_file` 的 `VideoOptions` 按需动态抽帧）；实测范围与其他 Agent 的理论兼容性见上文说明。
 - **Python 3.10+**：全部脚本仅依赖 Python 标准库，**零第三方 pip 依赖**。
 - **FFmpeg & FFprobe**：需已安装并加入系统 `PATH`。
   - 配备 NVIDIA 显卡时自动启用 CUDA `hevc_nvenc` / `h264_nvenc` 硬件加速；
   - 无独显环境自动无缝回退至 CPU `libx264`。
+- **可选 `faster-whisper-xxl`（仅开启 `--align` 时需要）**：默认流程完全无需 Whisper；如需按片启用可选词级时间轴打磨，可配置本机 `faster-whisper-xxl` 及离线模型（通过 `--whisper-exe`、环境变量 `FASTER_WHISPER_XXL_EXE` 或加入系统 `PATH`），未配置时自动降级保留多模态原轴。
 - **操作系统**：完整支持 Windows（含超时语音提醒弹窗）；Linux / macOS 可正常运行全部核心预处理与翻译流程（提醒脚本在非 Windows 下自动静默跳过）。
 
 ---
@@ -55,7 +82,7 @@
 
 ### 方式一：下载 Release 安装包（推荐）
 
-1. 前往 [Releases 页面](https://github.com/luluyayawawa123/video-translator/releases) 下载最新安装包 `video-translator-v2026.12.2.zip`。
+1. 前往 [Releases 页面](https://github.com/luluyayawawa123/video-translator/releases) 下载最新安装包 `video-translator-v2026.12.3.zip`。
 2. 将压缩包直接解压到你的 Agent 全局 Skills 目录（以 Antigravity 为例）：
    - **Windows**：`%USERPROFILE%\.gemini\config\skills\`
    - **macOS / Linux**：`~/.gemini/config/skills/`
@@ -96,6 +123,9 @@ git clone https://github.com/luluyayawawa123/video-translator.git ~/.gemini/conf
 # 显式切换为 2 FPS 静态抽帧模式（适用于纯 PPT / 静态口播）
 课程录屏 视频翻译 使用静态抽帧模式
 
+# 开启可选词级时间轴打磨（默认关闭，逐片生效；需可选配置本地 faster-whisper-xxl）
+长访谈视频 视频翻译 --align
+
 # 关闭 2 分钟超时语音提醒与完工播报
 技术分享视频 视频翻译 静音模式
 
@@ -135,12 +165,13 @@ video-translator/
 ├── LICENSE                              # MIT 开源协议
 ├── assets/                              # 离线预制语音提醒音频（WAV）
 ├── presets/                             # 12 套内置跨领域多文风翻译预设
-├── scripts/                             # 12 个零第三方依赖 Python 标准库脚本
+├── scripts/                             # 13 个零第三方依赖 Python 标准库脚本
 │   ├── prepare_video_segments.py        # 视频定位、双模式并行压制、时间轴硬校验与无损分段
-│   ├── merge_transcript_segments.py     # 分段 JSON 合并、全局时间轴换算与边界去重
+│   ├── merge_transcript_segments.py     # 分段 JSON 合并、全局时间轴换算、严格跨文件去重与冲突记录
 │   ├── extract_verify_clip.py           # 靶向复核切片（外扩 2s 纯音频 + 50ms 音量能量表）
 │   ├── idle_reminder.py                 # 2 分钟超时看门狗弹窗与完工单次语音播报
 │   ├── apply_corrections.py             # 应用用户勾选的原语纠错
+│   ├── align_timeline.py                # 可选：基于本地 faster-whisper-xxl 的词级时间轴打磨与复听闭环
 │   ├── append_batch.py                  # 分批译文追加
 │   ├── apply_translations.py            # 译文替换与零遗漏零空白硬校验
 │   ├── generate_alignment.py            # 语义对齐对照表生成
@@ -153,7 +184,9 @@ video-translator/
     ├── test_video_preprocessing.py      # 参数优先级、双模式帧率、动态 GOP 与编码回退
     ├── test_av_sync.py                  # 串/并行逐帧对齐、VFR 与长时漂移校验
     ├── test_segment_timeline.py         # 分段边界、Overlap 与全局时间轴还原
-    └── test_dynamic_sampling.py         # 代理帧率保留与探针校验
+    ├── test_overlap_review.py           # 保留真实重复、跨段冲突与逐项去重记录校验
+    ├── test_dynamic_sampling.py         # 代理帧率保留与探针校验
+    └── test_timeline_alignment.py       # 词级时间轴打磨、多语种对齐、声学收边与复听闭环校验
 ```
 
 ---
