@@ -240,7 +240,23 @@ $vtSkill = "$HOME\.gemini\config\skills\video-translator"
 
 ### 阶段 4.5：可选词级时间轴打磨（仅本片明确启用时执行）
 
-> **目的**：消除多模态模型在长视频上的时间轴漂移，同时防止背景音乐/伴奏拉歪 Whisper 时间轴。复用用户本地可选配置的 `faster-whisper-xxl`（支持通过 `--whisper-exe`、环境变量 `FASTER_WHISPER_XXL_EXE` 或系统 `PATH` 定位）与本地 `large-v2` 模型（CUDA + 原识别精度），仅校准已断句、已纠错原语 SRT 的 `start / end` 并做保护轻声尾音的轻量声学收边；**原文字、序号、条数与断句 100% 保持不变**，且不覆盖源视频目录中的 `_raw.srt` 与 `_raw_corrected.srt` 备份。
+> **目的**：消除多模态模型在长视频上的时间轴漂移，同时防止背景音乐/伴奏拉歪 Whisper 时间轴。默认复用用户本地可选配置的 `faster-whisper-xxl`（支持通过 `--whisper-exe`、环境变量 `FASTER_WHISPER_XXL_EXE` 或系统 `PATH` 定位）与本地 `large-v2` 模型（CUDA + 原识别精度），也支持通过 `--whisper-json` 接入任意其他本地 Whisper 后端产出的词级时间戳；仅校准已断句、已纠错原语 SRT 的 `start / end` 并做保护轻声尾音的轻量声学收边，**原文字、序号、条数与断句 100% 保持不变**，且不覆盖源视频目录中的 `_raw.srt` 与 `_raw_corrected.srt` 备份。
+
+0. **缺少依赖时的 AI 处置协议（关键）**：
+   - `align_timeline.py` 按优先级定位可执行文件：`--whisper-exe` > 环境变量 `FASTER_WHISPER_XXL_EXE` > 系统 `PATH` 中的 `faster-whisper-xxl(.exe)`；离线模型默认定位同级 `_models/faster-whisper-<model>/model.bin`（或通过 `--model-dir` 指定），脚本自身禁止静默触发联网下载。
+   - **若本机尚未安装 `faster-whisper-xxl` 或缺少离线模型**（运行步骤 1 返回 `fallback_kept_original` 且提示缺少 exe 或模型）：**严禁未经用户同意擅自下载大体积程序/模型，也严禁自行用 Whisper 替代听写**。必须立即向用户说明缺失情况，并提供以下 3 种标准处理方式由用户选择：
+     1. **协助安装 `faster-whisper-xxl`（Windows / Linux 推荐）**：征得用户同意后，引导或协助从 Purfview 官方 Releases（`https://github.com/Purfview/whisper-standalone-win/releases`）获取 `faster-whisper-xxl` 与离线模型（放入同级 `_models/faster-whisper-large-v2/`，含 `model.bin`），设置环境变量 `FASTER_WHISPER_XXL_EXE`（或传入 `--whisper-exe` / `--model-dir`）后重跑步骤 1。
+     2. **跨平台接入其他本地 Whisper 后端（macOS 或已有 `faster-whisper` / `mlx-whisper` / `whisperx` / `openai-whisper`）**：无需重写对齐与复听算法！征得用户同意后，先用 `ffmpeg -vn -ac 1 -ar 16000 -c:a pcm_s16le` 导出 16k 单声道 WAV 到 `<temp_dir>\timeline_align\audio_16k.wav`，再用用户环境可用的本地 Whisper 工具（或经同意在虚拟环境安装 `faster-whisper` 等）导出词级时间戳 JSON（格式为 `{"language": "<lang>", "segments": [{"start": 0.0, "end": 3.0, "words": [{"start": 0.1, "end": 0.4, "word": " Hello"}]}]}`），随后传入 `--whisper-json` 与 `--wav-path` 调用 `align_timeline.py`：
+        ```powershell
+        & $py "$vtSkill\scripts\align_timeline.py" "<源视频绝对路径>" "<阶段4定稿原语SRT绝对路径>" `
+            --whisper-json "<词级时间戳JSON路径>" `
+            --wav-path "<temp_dir>\timeline_align\audio_16k.wav" `
+            --output-srt "<源视频目录>\<视频主名>_raw_aligned.srt" `
+            --output-json "<temp_dir>\aligned_timeline.json" `
+            --lang "<原语代码，如 en / ja / ko>"
+        ```
+        即可完整复用脚本内置的多语种对齐、轻尾音声学收边、防 BGM 6 项异常检测与复听校验闭环。
+     3. **本次跳过打磨，沿用多模态原轴**：用户选择不配置时，如实记录降级原因并沿用阶段 4 定稿直接进入阶段 5。
 
 1. **执行词级时间轴对齐（内置稳定性保护与两级缓存）**：
    以阶段 4 的定稿原语 SRT（有采纳纠错用 `<视频主名>_raw_corrected.srt`，无采纳用 `<视频主名>_raw.srt`）为输入，运行内置脚本（临时 16k WAV 与 Whisper JSON 缓存放在 `<temp_dir>`，阶段 7.2 自动清除）：
@@ -255,7 +271,7 @@ $vtSkill = "$HOME\.gemini\config\skills\video-translator"
 
    - **稳定性保护**：脚本仅为 Whisper 子进程注入 `CT2_CUDA_ALLOCATOR=cub_caching` 与 `CT2_CUDA_CACHING_ALLOCATOR_CONFIG=2,6,27,1073741824`；启动 60 秒内临时故障自动重试一次，显存不足时将配置末项降至 `536870912` 重试，连续 120 秒无进展自动终止并保留原轴继续。
    - **缓存复用**：相同输入（原片/语种/模型/`source_hash` 一致）直接复用有效对齐结果（绝不覆盖已修正时间轴与 `reviewed_ids`）；仅改纠错稿时自动复用已校验的 16k WAV 与 Whisper 词级 JSON 秒级重映射；原片、语种或模型变更自动失效。
-   - 记录本次脚本返回的 `output_srt` 实际路径。重名时可能自动顺延，后续修补、复核、交付均以本次路径为准。若返回 `fallback_kept_original`（如未配置 `faster-whisper-xxl` 或推理失败），记录原因并沿用阶段 4 定稿进入阶段 5。
+   - 记录本次脚本返回的 `output_srt` 实际路径。重名时可能自动顺延，后续修补、复核、交付均以本次路径为准。若因缺失 exe/模型返回 `fallback_kept_original`，先按上文「步骤 0 缺少依赖时的 AI 处置协议」询问用户；若因推理超时/硬件故障降级或用户选择跳过，记录原因并沿用阶段 4 定稿进入阶段 5。
 
 2. **主代理全量复听异常条目（防 BGM 干扰，无 30 条截断）**：
    - 脚本以主代理原始时间轴为参照，**即使词匹配率 100% 也逐条检查**：未匹配/低匹配/跨度收缩、提前出现 ≥ 0.5 秒、延迟消失 ≥ 0.5 秒、任一端偏移 ≥ 1.0 秒、英文单词持续 ≥ 1.6 秒或日韩单字持续 ≥ 0.9 秒、句内相邻匹配词间隔 ≥ 1.5 秒、短句异常拉长或整条字幕持续 ≥ 8.0 秒，并**完整返回全部** `review_candidates` 与 `pending_review_ids`（不截断前 30 条）。

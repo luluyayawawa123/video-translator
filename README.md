@@ -73,7 +73,7 @@
 - **FFmpeg & FFprobe**：需已安装并加入系统 `PATH`。
   - 配备 NVIDIA 显卡时自动启用 CUDA `hevc_nvenc` / `h264_nvenc` 硬件加速；
   - 无独显环境自动无缝回退至 CPU `libx264`。
-- **可选 `faster-whisper-xxl`（仅开启 `--align` 时需要）**：默认流程完全无需 Whisper；如需按片启用可选词级时间轴打磨，可配置本机 `faster-whisper-xxl` 及离线模型（通过 `--whisper-exe`、环境变量 `FASTER_WHISPER_XXL_EXE` 或加入系统 `PATH`），未配置时自动降级保留多模态原轴。
+- **可选词级时间轴打磨后端（仅开启 `--align` 时需要）**：默认流程完全无需 Whisper；如需按片启用 `--align`，可配置本地 `faster-whisper-xxl` 或任意可导出词级时间戳 JSON 的本地 Whisper 后端（详见下文配置说明）；未配置时不会静默下载大文件，Agent 会先询问协助配置、跨平台接入其他后端或直接保留多模态原轴。
 - **操作系统**：完整支持 Windows（含超时语音提醒弹窗）；Linux / macOS 可正常运行全部核心预处理与翻译流程（提醒脚本在非 Windows 下自动静默跳过）。
 
 ---
@@ -142,6 +142,40 @@ git clone https://github.com/luluyayawawa123/video-translator.git ~/.gemini/conf
 | 任意语种（开启多说话人） | 上述无标签成品 + `<视频主名>_zh_speakers.srt` | 配音专用单语中文，每条开头带 `[SPEAKER_XX] ` |
 
 > 所有临时视频切片、探针与过程文件统一存放于系统临时目录，任务结束自动彻底清理；原始视频全程只读、绝不改动。
+
+---
+
+## 配置可选词级时间轴打磨（`--align`）
+
+默认翻译流程**无需安装任何 Whisper**。仅当你显式启用 `--align` 且希望进一步微调长视频时间轴时，才需要本地词级时间戳后端。
+
+如果电脑尚未配置后端，Agent **不会静默下载数 GB 的程序或模型**，而是会按 `SKILL.md` 中的处置协议先征询你选择以下三种方式之一：
+
+### 方式一：配置 `faster-whisper-xxl`（Windows / Linux 推荐）
+
+1. 前往 Purfview 官方 Releases 下载对应平台的便携压缩包并解压：
+   - https://github.com/Purfview/whisper-standalone-win/releases
+2. 将离线模型（默认 `large-v2`）放在可执行文件同级的 `_models/` 目录下（结构为 `_models/faster-whisper-large-v2/model.bin`，或运行时用 `--model-dir` 指定）。
+3. 任选一种方式让 `align_timeline.py` 定位到可执行文件（按优先级）：
+   - 运行时传 `--whisper-exe <路径>`；
+   - 设置环境变量 `FASTER_WHISPER_XXL_EXE`：
+     ```powershell
+     # Windows (PowerShell)
+     setx FASTER_WHISPER_XXL_EXE "D:\Tools\faster-whisper-xxl\faster-whisper-xxl.exe"
+     ```
+     ```bash
+     # Linux (bash/zsh)
+     export FASTER_WHISPER_XXL_EXE="/opt/faster-whisper-xxl/faster-whisper-xxl"
+     ```
+   - 或直接将可执行文件所在目录加入系统 `PATH`。
+
+### 方式二：跨平台复用任意本地 Whisper 后端（macOS 或已有 Python 环境推荐）
+
+`scripts/align_timeline.py` 原生提供 `--whisper-json` 与 `--wav-path` 接口。如果你使用 **macOS**，或本机已有 Python `faster-whisper`、`mlx-whisper`、`whisperx`、`openai-whisper` 等工具，无需安装 `faster-whisper-xxl`：Agent 可在征得你同意后，用本地工具导出兼容的词级时间戳 JSON（包含 `segments[].words[].{start, end, word}`）与 16k 单声道 WAV 直接喂给 `align_timeline.py`，完整复用全部多语种对齐、轻尾音声学收边、防 BGM 异常检测与复听校验闭环。
+
+### 方式三：暂不配置，直接沿用多模态原轴
+
+如果暂时不想折腾本地 Whisper 环境，确认跳过后脚本会自动保留阶段 4 的多模态原生时间轴继续翻译。
 
 ---
 
